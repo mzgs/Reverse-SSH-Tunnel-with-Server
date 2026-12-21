@@ -47,8 +47,7 @@ OpenSSH is included with macOS. Launch at login requires macOS 13 or later.
 ### Windows
 
 1. Download the Windows ZIP and choose **Extract All**. Keep the extracted folder in a permanent location.
-2. Ensure the **OpenSSH Client** optional feature is installed, and check `ssh -V` in PowerShell.
-3. Open **reverse-ssh-tunnel-with-server.exe** from the extracted folder.
+2. Open **reverse-ssh-tunnel-with-server.exe** from the extracted folder. If `ssh` is not found when connecting, SSH Tunnel Plus checks the standard Windows OpenSSH folders and otherwise runs `winget install --id Microsoft.OpenSSH.Preview -e` automatically (you may see a Windows UAC prompt). You can also install OpenSSH manually and verify with `ssh -V` in PowerShell.
 
 The executable is unsigned. If Windows SmartScreen blocks it, review the download's source and use **More info → Run anyway** only if you trust it and that option is available.
 

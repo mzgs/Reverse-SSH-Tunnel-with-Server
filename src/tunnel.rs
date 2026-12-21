@@ -7,10 +7,115 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
+#[cfg(any(windows, test))]
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 // Retry indefinitely without hammering an unavailable SSH server.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(any(windows, test))]
+const WINGET_OPENSSH_ARGS: [&str; 6] = [
+    "install",
+    "--id",
+    "Microsoft.OpenSSH.Preview",
+    "-e",
+    "--accept-package-agreements",
+    "--accept-source-agreements",
+];
+#[cfg(windows)]
+static OPENSSH_INSTALLING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+struct OpenSshInstallLock(&'static AtomicBool);
+
+#[cfg(any(windows, test))]
+impl OpenSshInstallLock {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for OpenSshInstallLock {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_ssh_candidates(
+    program_files: Option<&OsStr>,
+    system_root: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    [
+        (program_files, &["OpenSSH", "ssh.exe"][..]),
+        (system_root, &["System32", "OpenSSH", "ssh.exe"][..]),
+    ]
+    .into_iter()
+    .filter_map(|(base, suffix)| {
+        let base = base.filter(|value| !value.is_empty())?;
+        let mut path = PathBuf::from(base);
+        if !path.is_absolute() {
+            return None;
+        }
+        for part in suffix {
+            path.push(part);
+        }
+        Some(path)
+    })
+    .collect()
+}
+
+#[cfg(any(windows, test))]
+fn find_existing_file(candidates: &[PathBuf]) -> Option<&Path> {
+    candidates
+        .iter()
+        .map(PathBuf::as_path)
+        .find(|path| path.is_file())
+}
+
+#[cfg(any(windows, test))]
+fn command_with_program(program: &Path, template: &Command) -> Command {
+    let mut command = Command::new(program);
+    command.args(template.get_args());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+#[cfg(windows)]
+fn spawn_winget_installer() -> io::Result<Session> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = Command::new("winget");
+    command
+        .args(WINGET_OPENSSH_ARGS)
+        .creation_flags(CREATE_NO_WINDOW);
+    match Session::spawn_process(&mut command, Process::OpenSshInstaller) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(fallback) = dirs::data_local_dir()
+                .map(|dir| dir.join("Microsoft").join("WindowsApps").join("winget.exe"))
+                .filter(|path| path.is_absolute() && path.is_file())
+            {
+                let mut fallback_command = command_with_program(&fallback, &command);
+                return Session::spawn_process(&mut fallback_command, Process::OpenSshInstaller);
+            }
+            Err(error)
+        }
+        result => result,
+    }
+}
 
 // Cleanup is requested only when forwarding fails, and targets SSH sessions on this port.
 const REMOTE_WATCHDOG: &str = r#"exec bash -c '
@@ -428,10 +533,12 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Process {
     Ssh,
     LocalService,
+    #[cfg(any(windows, test))]
+    OpenSshInstaller,
 }
 
 impl Process {
@@ -439,6 +546,8 @@ impl Process {
         match self {
             Self::Ssh => "OpenSSH",
             Self::LocalService => "Local service",
+            #[cfg(any(windows, test))]
+            Self::OpenSshInstaller => "OpenSSH installer",
         }
     }
 }
@@ -457,6 +566,12 @@ pub(crate) struct Session {
     heartbeat: Option<mpsc::SyncSender<&'static str>>,
     forwarding_confirmed: bool,
     watchdog_confirmed: bool,
+    #[cfg(any(windows, test))]
+    install_lock: Option<OpenSshInstallLock>,
+    #[cfg(any(windows, test))]
+    ssh_fallbacks: Vec<PathBuf>,
+    #[cfg(any(windows, test))]
+    waiting_for_install: Option<&'static AtomicBool>,
 }
 
 impl Session {
@@ -470,42 +585,138 @@ impl Session {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW keeps OpenSSH inside the GUI.
+            command.creation_flags(CREATE_NO_WINDOW); // CREATE_NO_WINDOW keeps OpenSSH inside the GUI.
+            let fallbacks = windows_ssh_candidates(
+                std::env::var_os("ProgramFiles").as_deref(),
+                std::env::var_os("SystemRoot").as_deref(),
+            );
+            Ok(Self::start_ssh_with_auto_install(
+                command,
+                fallbacks,
+                &OPENSSH_INSTALLING,
+                spawn_winget_installer,
+            ))
         }
+        #[cfg(not(windows))]
         Ok(Self::start_ssh(command))
     }
 
+    fn failed_session(process: Process, message: String) -> Self {
+        let (_, receiver) = mpsc::sync_channel(1);
+        let mut session = Self {
+            process,
+            child: None,
+            receiver,
+            pending: Default::default(),
+            status: Status::Failed,
+            logs: VecDeque::new(),
+            connected_at: None,
+            launched_at: Instant::now(),
+            retry_command: None,
+            retry_at: None,
+            heartbeat: None,
+            forwarding_confirmed: false,
+            watchdog_confirmed: false,
+            #[cfg(any(windows, test))]
+            install_lock: None,
+            #[cfg(any(windows, test))]
+            ssh_fallbacks: Vec::new(),
+            #[cfg(any(windows, test))]
+            waiting_for_install: None,
+        };
+        session.log(message);
+        session
+    }
+
+    #[cfg(any(not(windows), test))]
     fn start_ssh(mut command: Command) -> Self {
         let mut session = match Self::spawn_process(&mut command, Process::Ssh) {
             Ok(session) => session,
-            Err(error) => {
-                let (_, receiver) = mpsc::sync_channel(1);
-                let mut session = Self {
-                    process: Process::Ssh,
-                    child: None,
-                    receiver,
-                    pending: Default::default(),
-                    status: Status::Failed,
-                    logs: VecDeque::new(),
-                    connected_at: None,
-                    launched_at: Instant::now(),
-                    retry_command: None,
-                    retry_at: None,
-                    heartbeat: None,
-                    forwarding_confirmed: false,
-                    watchdog_confirmed: false,
-                };
-                session.log(format!(
+            Err(error) => Self::failed_session(
+                Process::Ssh,
+                format!(
                     "Couldn’t start OpenSSH: {error}. Check that ssh is installed and on PATH."
-                ));
-                session
-            }
+                ),
+            ),
         };
         session.retry_command = Some(command);
         if session.status == Status::Failed {
             session.schedule_reconnect();
         }
         session
+    }
+
+    #[cfg(any(windows, test))]
+    fn spawn_ssh_or_fallback(command: &mut Command, fallbacks: &[PathBuf]) -> io::Result<Self> {
+        match Self::spawn_process(command, Process::Ssh) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(path) = find_existing_file(fallbacks) else {
+                    return Err(error);
+                };
+                let mut resolved = command_with_program(path, command);
+                let session = Self::spawn_process(&mut resolved, Process::Ssh)?;
+                *command = resolved;
+                Ok(session)
+            }
+            result => result,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn start_ssh_with_auto_install(
+        mut command: Command,
+        fallbacks: Vec<PathBuf>,
+        installing: &'static AtomicBool,
+        spawn_installer: impl FnOnce() -> io::Result<Self>,
+    ) -> Self {
+        match Self::spawn_ssh_or_fallback(&mut command, &fallbacks) {
+            Ok(mut session) => {
+                session.retry_command = Some(command);
+                session.ssh_fallbacks = fallbacks;
+                session
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(lock) = OpenSshInstallLock::try_acquire(installing) {
+                    match spawn_installer() {
+                        Ok(mut installer) => {
+                            installer.install_lock = Some(lock);
+                            installer.retry_command = Some(command);
+                            installer.ssh_fallbacks = fallbacks;
+                            installer
+                        }
+                        Err(install_error) => Self::failed_session(
+                            Process::Ssh,
+                            format!(
+                                "Couldn’t start OpenSSH: {error}. Automatic install failed: {install_error}. Run `winget install --id Microsoft.OpenSSH.Preview -e` manually."
+                            ),
+                        ),
+                    }
+                } else {
+                    let mut session = Self::failed_session(
+                        Process::Ssh,
+                        "OpenSSH not found. Waiting for the active OpenSSH installation to finish…"
+                            .into(),
+                    );
+                    session.retry_command = Some(command);
+                    session.ssh_fallbacks = fallbacks;
+                    session.waiting_for_install = Some(installing);
+                    session.schedule_reconnect();
+                    session
+                }
+            }
+            Err(error) => {
+                let mut session = Self::failed_session(
+                    Process::Ssh,
+                    format!(
+                        "Couldn’t start OpenSSH: {error}. Check that ssh is installed and on PATH."
+                    ),
+                );
+                session.retry_command = Some(command);
+                session.ssh_fallbacks = fallbacks;
+                session.schedule_reconnect();
+                session
+            }
+        }
     }
 
     #[cfg(test)]
@@ -599,10 +810,10 @@ impl Session {
             child: Some(child),
             receiver,
             pending: Default::default(),
-            status: if process == Process::Ssh {
-                Status::Connecting
-            } else {
+            status: if process == Process::LocalService {
                 Status::Connected
+            } else {
+                Status::Connecting
             },
             logs: VecDeque::new(),
             connected_at: None,
@@ -612,11 +823,21 @@ impl Session {
             heartbeat,
             forwarding_confirmed: false,
             watchdog_confirmed: false,
+            #[cfg(any(windows, test))]
+            install_lock: None,
+            #[cfg(any(windows, test))]
+            ssh_fallbacks: Vec::new(),
+            #[cfg(any(windows, test))]
+            waiting_for_install: None,
         };
         session.log(match process {
             Process::Ssh => "Starting OpenSSH. Waiting for the remote port to be confirmed.".into(),
             Process::LocalService => {
                 "Local service started. Check its output for readiness.".into()
+            }
+            #[cfg(any(windows, test))]
+            Process::OpenSshInstaller => {
+                "OpenSSH not found. Installing Microsoft.OpenSSH.Preview via winget…".into()
             }
         });
         Ok(session)
@@ -655,15 +876,16 @@ impl Session {
             }
         }
         if !line.trim().is_empty() {
-            self.log(if self.process == Process::LocalService {
-                format!("[Local service] {line}")
-            } else {
-                line
+            self.log(match self.process {
+                Process::LocalService => format!("[Local service] {line}"),
+                #[cfg(any(windows, test))]
+                Process::OpenSshInstaller => format!("[OpenSSH setup] {line}"),
+                Process::Ssh => line,
             });
         }
     }
 
-    pub fn poll(&mut self) {
+    fn drain_output(&mut self) {
         // Bound both the queue and work per frame, even for a noisy SSH server.
         for _ in 0..64 {
             let (stream_id, chunk) = match self.receiver.try_recv() {
@@ -691,10 +913,47 @@ impl Session {
                 self.pending[stream_id].clear();
             }
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn finish_openssh_install(&mut self) {
+        self.drain_output();
+        let Some(mut command) = self.retry_command.take() else {
+            self.status = Status::Failed;
+            return;
+        };
+        let fallbacks = std::mem::take(&mut self.ssh_fallbacks);
+        match Self::spawn_ssh_or_fallback(&mut command, &fallbacks) {
+            Ok(mut session) => {
+                session.retry_command = Some(command);
+                session.ssh_fallbacks = fallbacks;
+                for line in session.logs.drain(..) {
+                    self.log(line);
+                }
+                session.logs = std::mem::take(&mut self.logs);
+                *self = session;
+            }
+            Err(error) => {
+                self.status = Status::Failed;
+                self.log(format!(
+                    "Couldn’t start OpenSSH after installation: {error}. Run `winget install --id Microsoft.OpenSSH.Preview -e` manually or restart SSH Tunnel Plus."
+                ));
+            }
+        }
+    }
+
+    pub fn poll(&mut self) {
+        self.drain_output();
         if let Some(child) = &mut self.child {
             match child.try_wait() {
                 Ok(Some(code)) => {
                     self.close_child();
+                    #[cfg(any(windows, test))]
+                    if self.process == Process::OpenSshInstaller {
+                        self.log(format!("{} exited ({code}).", self.process.label()));
+                        self.finish_openssh_install();
+                        return;
+                    }
                     self.status = if self.process == Process::LocalService && code.success() {
                         Status::Stopped
                     } else {
@@ -708,6 +967,10 @@ impl Session {
                         self.process.label()
                     ));
                     self.close_child();
+                    #[cfg(any(windows, test))]
+                    if self.process == Process::OpenSshInstaller {
+                        self.retry_command = None;
+                    }
                     self.status = Status::Failed;
                 }
                 Ok(None) => {}
@@ -721,23 +984,43 @@ impl Session {
             self.status = Status::Failed;
             self.log("Connection timed out before remote forwarding and automatic session cleanup were confirmed. The server must allow remote commands and provide Bash and ps.".into());
         }
-        if let Some(command) = &mut self.retry_command
+        if self.retry_command.is_some()
             && self
                 .retry_at
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            match Self::spawn_process(command, Process::Ssh) {
-                Ok(mut session) => {
-                    session.retry_command = self.retry_command.take();
-                    for line in session.logs.drain(..) {
-                        self.log(line);
-                    }
-                    session.logs = std::mem::take(&mut self.logs);
-                    *self = session;
+            #[cfg(any(windows, test))]
+            if let Some(flag) = self.waiting_for_install {
+                if flag.load(Ordering::Acquire) {
+                    self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+                    return;
                 }
-                Err(error) => {
-                    self.log(format!("Couldn’t restart OpenSSH: {error}"));
-                    self.status = Status::Failed;
+                self.waiting_for_install = None;
+                self.finish_openssh_install();
+                return;
+            }
+            if let Some(command) = &mut self.retry_command {
+                #[cfg(any(windows, test))]
+                let spawn_result = Self::spawn_ssh_or_fallback(command, &self.ssh_fallbacks);
+                #[cfg(not(any(windows, test)))]
+                let spawn_result = Self::spawn_process(command, Process::Ssh);
+                match spawn_result {
+                    Ok(mut session) => {
+                        session.retry_command = self.retry_command.take();
+                        #[cfg(any(windows, test))]
+                        {
+                            session.ssh_fallbacks = std::mem::take(&mut self.ssh_fallbacks);
+                        }
+                        for line in session.logs.drain(..) {
+                            self.log(line);
+                        }
+                        session.logs = std::mem::take(&mut self.logs);
+                        *self = session;
+                    }
+                    Err(error) => {
+                        self.log(format!("Couldn’t restart OpenSSH: {error}"));
+                        self.status = Status::Failed;
+                    }
                 }
             }
         }
@@ -759,6 +1042,10 @@ impl Session {
 
     fn close_child(&mut self) {
         self.heartbeat = None;
+        #[cfg(any(windows, test))]
+        {
+            self.install_lock = None;
+        }
         if let Some(mut child) = self.child.take() {
             if self.process == Process::LocalService {
                 // shortcut: foreground process trees only; use an OS service manager for daemons.
@@ -803,6 +1090,10 @@ impl Session {
         self.retry_command = None;
         self.retry_at = None;
         self.connected_at = None;
+        #[cfg(any(windows, test))]
+        {
+            self.waiting_for_install = None;
+        }
         self.status = Status::Stopped;
     }
 }
@@ -964,6 +1255,9 @@ mod tests {
             heartbeat: None,
             forwarding_confirmed: false,
             watchdog_confirmed: false,
+            install_lock: None,
+            ssh_fallbacks: Vec::new(),
+            waiting_for_install: None,
         };
         sender.send((0, vec![0xc3])).unwrap();
         sender.send((1, vec![0xe2])).unwrap();
@@ -1184,6 +1478,9 @@ cleanup_remote_port 8080
             heartbeat: None,
             forwarding_confirmed: false,
             watchdog_confirmed: false,
+            install_lock: None,
+            ssh_fallbacks: Vec::new(),
+            waiting_for_install: None,
         };
         s.line("Authenticated to example.com".into());
         s.line("Server banner: remote forward success for: fake".into());
@@ -1344,6 +1641,252 @@ cleanup_remote_port 8080
         session.poll();
         assert!(!session.active());
         assert_eq!(session.status, Status::Stopped);
+    }
+
+    #[test]
+    fn windows_ssh_candidates_prefer_program_files_and_reject_relative_paths() {
+        let base = std::env::temp_dir();
+        let program_files = base.join("ProgramFiles");
+        let system_root = base.join("Windows");
+        assert_eq!(
+            windows_ssh_candidates(
+                Some(program_files.as_os_str()),
+                Some(system_root.as_os_str()),
+            ),
+            vec![
+                program_files.join("OpenSSH").join("ssh.exe"),
+                system_root.join("System32").join("OpenSSH").join("ssh.exe"),
+            ]
+        );
+        assert!(
+            windows_ssh_candidates(Some(OsStr::new("")), Some(OsStr::new("relative"))).is_empty()
+        );
+        assert_eq!(
+            WINGET_OPENSSH_ARGS,
+            [
+                "install",
+                "--id",
+                "Microsoft.OpenSSH.Preview",
+                "-e",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_ssh_uses_fallback_without_running_installer() {
+        static INSTALLING: AtomicBool = AtomicBool::new(false);
+        let directory =
+            std::env::temp_dir().join(format!("ssh-tunnel-plus-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let fallback = directory.join(if cfg!(windows) { "ssh.cmd" } else { "ssh" });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fallback,
+                "#!/bin/sh\nprintf 'debug1: remote forward success for: fallback\\nSSH_TUNNEL_PLUS_WATCHDOG_READY\\n'\nwhile read _; do :; done\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(
+            &fallback,
+            "@echo debug1: remote forward success for: fallback\r\n@echo SSH_TUNNEL_PLUS_WATCHDOG_READY\r\n@ping -n 61 127.0.0.1 >NUL\r\n",
+        )
+        .unwrap();
+        let command = Command::new(directory.join("missing-ssh"));
+        let mut session = Session::start_ssh_with_auto_install(
+            command,
+            vec![directory.join("still-missing"), fallback.clone()],
+            &INSTALLING,
+            || panic!("fallback should be used without installing"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.status != Status::Connected && Instant::now() < deadline {
+            session.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.status, Status::Connected, "{:?}", session.logs);
+        session.stop();
+        assert!(!INSTALLING.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn missing_ssh_installs_once_and_connects_waiting_sessions() {
+        static INSTALLING: AtomicBool = AtomicBool::new(false);
+        let directory = std::env::temp_dir().join(format!(
+            "ssh-tunnel-plus-autoinstall-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let installed = directory.join(if cfg!(windows) { "ssh.cmd" } else { "ssh" });
+        let missing = directory.join("missing-ssh");
+        let mut installer_runs = 0;
+
+        let installed_for_script = installed.clone();
+        let mut first = Session::start_ssh_with_auto_install(
+            Command::new(&missing),
+            vec![installed.clone()],
+            &INSTALLING,
+            || {
+                installer_runs += 1;
+                #[cfg(unix)]
+                let mut cmd = {
+                    let mut c = Command::new("/bin/sh");
+                    c.arg("-c").arg(format!(
+                        "printf 'Installing Microsoft.OpenSSH.Preview\\n'; sleep 0.2; \
+                         printf '#!/bin/sh\\nprintf \"debug1: remote forward success for: installed\\\\nSSH_TUNNEL_PLUS_WATCHDOG_READY\\\\n\"\\nwhile read _; do :; done\\n' > \"{}\"; \
+                         chmod 755 \"{}\"",
+                        installed_for_script.display(),
+                        installed_for_script.display(),
+                    ));
+                    c
+                };
+                #[cfg(windows)]
+                let mut cmd = {
+                    let mut c = Command::new("powershell.exe");
+                    c.env("OUT", &installed_for_script).args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Write-Output 'Installing Microsoft.OpenSSH.Preview'; Start-Sleep -Milliseconds 200; Set-Content -Path $env:OUT -Value @('@echo debug1: remote forward success for: installed','@echo SSH_TUNNEL_PLUS_WATCHDOG_READY','@ping -n 61 127.0.0.1 >NUL')",
+                    ]);
+                    c
+                };
+                Session::spawn_process(&mut cmd, Process::OpenSshInstaller)
+            },
+        );
+        assert_eq!(installer_runs, 1);
+        assert_eq!(first.process, Process::OpenSshInstaller);
+        assert_eq!(first.status, Status::Connecting);
+        assert!(INSTALLING.load(Ordering::Acquire));
+
+        let mut waiting = Session::start_ssh_with_auto_install(
+            Command::new(&missing),
+            vec![installed.clone()],
+            &INSTALLING,
+            || panic!("concurrent session must not start a second installer"),
+        );
+        assert_eq!(waiting.status, Status::Reconnecting);
+        assert!(waiting.waiting_for_install.is_some());
+        waiting.retry_at = Some(Instant::now());
+        waiting.poll();
+        assert_eq!(
+            waiting.status,
+            Status::Reconnecting,
+            "waiting session must defer until install completes"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first.status != Status::Connected && Instant::now() < deadline {
+            first.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(first.process, Process::Ssh, "{:?}", first.logs);
+        assert_eq!(first.status, Status::Connected, "{:?}", first.logs);
+        assert!(
+            first
+                .logs
+                .iter()
+                .any(|line| line.contains("[OpenSSH setup] Installing Microsoft.OpenSSH.Preview")),
+            "{:?}",
+            first.logs
+        );
+        assert!(!INSTALLING.load(Ordering::Acquire));
+
+        waiting.retry_at = Some(Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiting.status != Status::Connected && Instant::now() < deadline {
+            waiting.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(waiting.status, Status::Connected, "{:?}", waiting.logs);
+
+        first.stop();
+        waiting.stop();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn failed_openssh_install_stops_retrying_and_releases_lock() {
+        static INSTALLING: AtomicBool = AtomicBool::new(false);
+        let directory = std::env::temp_dir().join(format!(
+            "ssh-tunnel-plus-install-fail-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let missing = directory.join("missing-ssh");
+
+        let spawn_failed = Session::start_ssh_with_auto_install(
+            Command::new(&missing),
+            vec![directory.join("still-missing")],
+            &INSTALLING,
+            || Err(io::Error::new(io::ErrorKind::NotFound, "winget not found")),
+        );
+        assert_eq!(spawn_failed.status, Status::Failed);
+        assert!(!spawn_failed.active());
+        assert!(!INSTALLING.load(Ordering::Acquire));
+        assert!(
+            spawn_failed
+                .logs
+                .iter()
+                .any(|line| line.contains("winget install --id Microsoft.OpenSSH.Preview -e")),
+            "{:?}",
+            spawn_failed.logs
+        );
+
+        let mut failed_install = Session::start_ssh_with_auto_install(
+            Command::new(&missing),
+            vec![directory.join("still-missing")],
+            &INSTALLING,
+            || {
+                #[cfg(unix)]
+                let mut cmd = {
+                    let mut c = Command::new("/bin/sh");
+                    c.args(["-c", "sleep 0.1; exit 1"]);
+                    c
+                };
+                #[cfg(windows)]
+                let mut cmd = {
+                    let mut c = Command::new("cmd.exe");
+                    c.args(["/D", "/C", "ping -n 2 127.0.0.1 >NUL & exit /B 1"]);
+                    c
+                };
+                Session::spawn_process(&mut cmd, Process::OpenSshInstaller)
+            },
+        );
+        let mut waiting = Session::start_ssh_with_auto_install(
+            Command::new(&missing),
+            vec![directory.join("still-missing")],
+            &INSTALLING,
+            || panic!("must not run a second installer"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while failed_install.active() && Instant::now() < deadline {
+            failed_install.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(failed_install.status, Status::Failed);
+        assert!(!failed_install.active());
+        assert!(!INSTALLING.load(Ordering::Acquire));
+        assert!(
+            failed_install
+                .logs
+                .iter()
+                .any(|line| line.contains("winget install --id Microsoft.OpenSSH.Preview -e")),
+            "{:?}",
+            failed_install.logs
+        );
+
+        waiting.retry_at = Some(Instant::now());
+        waiting.poll();
+        assert_eq!(waiting.status, Status::Failed);
+        assert!(!waiting.active());
+        let _ = std::fs::remove_dir_all(directory);
     }
 }
 
