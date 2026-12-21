@@ -164,6 +164,136 @@ cleanup_remote_port() {
         printf "%s\n" "Stopped old SSH tunnel $pid on remote port $port."
     done
 }
+reload_sshd() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if "${run_priv[@]}" systemctl is-active --quiet ssh.service 2>/dev/null; then
+            "${run_priv[@]}" systemctl reload ssh.service && return 0
+        elif "${run_priv[@]}" systemctl is-active --quiet sshd.service 2>/dev/null; then
+            "${run_priv[@]}" systemctl reload sshd.service && return 0
+        elif "${run_priv[@]}" systemctl is-active --quiet ssh.socket 2>/dev/null || "${run_priv[@]}" systemctl is-active --quiet sshd.socket 2>/dev/null; then
+            return 0
+        fi
+    fi
+    if command -v service >/dev/null 2>&1; then
+        "${run_priv[@]}" service ssh reload 2>/dev/null && return 0
+        "${run_priv[@]}" service sshd reload 2>/dev/null && return 0
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        "${run_priv[@]}" rc-service sshd reload 2>/dev/null && return 0
+    fi
+    for pidfile in /run/sshd.pid /var/run/sshd.pid; do
+        if [ -r "$pidfile" ]; then
+            sshd_pid=$(cat "$pidfile")
+            if [[ $sshd_pid =~ ^[0-9]+$ ]] && [ "$sshd_pid" -gt 1 ]; then
+                "${run_priv[@]}" kill -HUP "$sshd_pid" && return 0
+            fi
+        fi
+    done
+    return 1
+}
+ensure_gateway_ports() {
+    sshd_config=${sshd_config:-/etc/ssh/sshd_config}
+    sshd_config_dir=${sshd_config_dir:-/etc/ssh/sshd_config.d}
+    sshd_bin=$(PATH="$PATH:/usr/sbin:/sbin" command -v sshd || true)
+    if [ -z "$sshd_bin" ]; then
+        printf "%s\n" "Could not check GatewayPorts automatically: sshd not found on the server." >&2
+        return 0
+    fi
+    run_priv=()
+    if [ "$(id -u)" -ne 0 ]; then
+        if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            run_priv=(sudo -n)
+        else
+            if ! grep -Eiq "^[[:space:]]*GatewayPorts[[:space:]]+(clientspecified|yes)([[:space:]]|$)" "$sshd_config" "$sshd_config_dir"/*.conf 2>/dev/null; then
+                printf "%s\n" "Public access requested, but automatic GatewayPorts setup requires root or passwordless sudo." >&2
+            fi
+            return 0
+        fi
+    fi
+    get_gateway_ports() {
+        "${run_priv[@]}" "$sshd_bin" -T 2>/dev/null | while IFS= read -r line; do
+            case "$line" in
+                [Gg][Aa][Tt][Ee][Ww][Aa][Yy][Pp][Oo][Rr][Tt][Ss]" "*)
+                    printf "%s\n" "${line#* }"
+                    break ;;
+            esac
+        done
+    }
+    case "$(get_gateway_ports)" in
+        [Cc][Ll][Ii][Ee][Nn][Tt][Ss][Pp][Ee][Cc][Ii][Ff][Ii][Ee][Dd]|[Yy][Ee][Ss])
+            return 0 ;;
+        [Nn][Oo]) ;;
+        *)
+            printf "%s\n" "Could not read effective GatewayPorts setting from sshd -T." >&2
+            return 0 ;;
+    esac
+    updated=0
+    dropin="$sshd_config_dir/00-ssh-tunnel-plus-gateway-ports.conf"
+    if [ -d "$sshd_config_dir" ] && grep -Eiq "^[[:space:]]*Include[[:space:]].*sshd_config\.d" "$sshd_config" 2>/dev/null; then
+        if printf "%s\n" "GatewayPorts clientspecified" | "${run_priv[@]}" tee "$dropin" >/dev/null && "${run_priv[@]}" chmod 644 "$dropin"; then
+            if "${run_priv[@]}" "$sshd_bin" -t 2>/dev/null && [[ "$(get_gateway_ports)" =~ ^([Cc][Ll][Ii][Ee][Nn][Tt][Ss][Pp][Ee][Cc][Ii][Ff][Ii][Ee][Dd]|[Yy][Ee][Ss])$ ]]; then
+                updated=1
+            else
+                "${run_priv[@]}" rm -f "$dropin" 2>/dev/null || true
+            fi
+        fi
+    fi
+    if [ "$updated" -eq 0 ] && [ -f "$sshd_config" ]; then
+        backup=$(mktemp) && candidate=$(mktemp) || {
+            printf "%s\n" "Could not create temporary files to update GatewayPorts." >&2
+            return 0
+        }
+        chmod 600 "$backup" "$candidate"
+        if "${run_priv[@]}" cat "$sshd_config" > "$backup"; then
+            replaced=0
+            in_match=0
+            {
+                while IFS= read -r line || [ -n "$line" ]; do
+                    if [ "$in_match" -eq 0 ] && [[ "$line" =~ ^[[:space:]]*[Mm][Aa][Tt][Cc][Hh]([[:space:]]|=) ]]; then
+                        in_match=1
+                    fi
+                    if [ "$in_match" -eq 0 ] && [ "$replaced" -eq 0 ] && [[ "$line" =~ ^[[:space:]]*[Gg][Aa][Tt][Ee][Ww][Aa][Yy][Pp][Oo][Rr][Tt][Ss]([[:space:]]|=) ]]; then
+                        printf "%s\n" "GatewayPorts clientspecified"
+                        replaced=1
+                    else
+                        printf "%s\n" "$line"
+                    fi
+                done < "$backup"
+            } > "$candidate"
+            if [ "$replaced" -eq 0 ]; then
+                {
+                    printf "%s\n" "GatewayPorts clientspecified"
+                    cat "$backup"
+                } > "$candidate"
+            fi
+            if "${run_priv[@]}" tee "$sshd_config" < "$candidate" >/dev/null \
+                && "${run_priv[@]}" "$sshd_bin" -t 2>/dev/null \
+                && [[ "$(get_gateway_ports)" =~ ^([Cc][Ll][Ii][Ee][Nn][Tt][Ss][Pp][Ee][Cc][Ii][Ff][Ii][Ee][Dd]|[Yy][Ee][Ss])$ ]]; then
+                updated=1
+            else
+                "${run_priv[@]}" tee "$sshd_config" < "$backup" >/dev/null 2>&1 || true
+            fi
+        fi
+        rm -f "$backup" "$candidate"
+    fi
+    if [ "$updated" -eq 0 ]; then
+        printf "%s\n" "Could not enable GatewayPorts clientspecified automatically. Update sshd_config and reload sshd on the server." >&2
+        return 0
+    fi
+    if reload_sshd; then
+        printf "%s\n" "Enabled GatewayPorts clientspecified on the SSH server and reloaded sshd. Reconnecting to bind the public port."
+        return 2
+    else
+        printf "%s\n" "Updated GatewayPorts clientspecified, but could not reload sshd automatically. Reload sshd on the server, then reconnect." >&2
+        return 0
+    fi
+}
+if [ "$2" = public ]; then
+    ensure_gateway_ports
+    if [ "$?" -eq 2 ]; then
+        exit 0
+    fi
+fi
 printf "%s\n" SSH_TUNNEL_PLUS_WATCHDOG_READY
 while IFS= read -r -t 45 heartbeat; do
     if [ "$heartbeat" = cleanup ]; then
@@ -450,7 +580,11 @@ impl Profile {
             "-R".into(),
             self.forwarding(),
             self.server.clone(),
-            format!("{REMOTE_WATCHDOG} {}", self.remote_port),
+            format!(
+                "{REMOTE_WATCHDOG} {} {}",
+                self.remote_port,
+                if self.public { "public" } else { "private" }
+            ),
         ]);
         args
     }
@@ -1279,13 +1413,28 @@ mod tests {
         let mut p = profile();
         assert!(p.validate().is_ok());
         assert_eq!(p.forwarding(), "127.0.0.1:8080:127.0.0.1:3000");
+        assert_eq!(
+            p.ssh_args().last().unwrap(),
+            &format!("{REMOTE_WATCHDOG} 8080 private")
+        );
         p.public = true;
         p.local_host = "::1".into();
         assert_eq!(p.forwarding(), "0.0.0.0:8080:[::1]:3000");
         p.identity = "/keys/a key with spaces".into();
         let args = p.ssh_args();
         assert!(!args.iter().any(|arg| arg == "-N" || arg == "-n"));
-        assert_eq!(args.last().unwrap(), &format!("{REMOTE_WATCHDOG} 8080"));
+        assert_eq!(
+            args.last().unwrap(),
+            &format!("{REMOTE_WATCHDOG} 8080 public")
+        );
+        let inner = REMOTE_WATCHDOG
+            .strip_prefix("exec bash -c '")
+            .and_then(|s| s.strip_suffix("' ssh-tunnel-plus"))
+            .expect("watchdog uses single-quoted bash -c wrapper");
+        assert!(
+            !inner.contains('\''),
+            "watchdog body must not contain single quotes"
+        );
         assert!(
             args.windows(2)
                 .any(|v| v == ["-i", "/keys/a key with spaces"])
@@ -1337,9 +1486,7 @@ mod tests {
     #[test]
     fn linux_remote_cleanup_stops_tunnels_and_protects_other_listeners() {
         let start = REMOTE_WATCHDOG.find("cleanup_remote_port() {").unwrap();
-        let end = REMOTE_WATCHDOG
-            .find("printf \"%s\\n\" SSH_TUNNEL_PLUS_WATCHDOG_READY")
-            .unwrap();
+        let end = REMOTE_WATCHDOG.find("reload_sshd() {").unwrap();
         let cleanup = &REMOTE_WATCHDOG[start..end];
         for (pid, process, ssh_port, allowed) in [
             ("123456", "sshd: root", "22", true),
@@ -1378,6 +1525,175 @@ cleanup_remote_port 8080
                 "{process}: {output:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_remote_gateway_ports_enables_dropin_fallback_and_rolls_back_on_error() {
+        let start = REMOTE_WATCHDOG.find("reload_sshd() {").unwrap();
+        let end = REMOTE_WATCHDOG
+            .find("if [ \"$2\" = public ]; then")
+            .unwrap();
+        let gateway_helpers = &REMOTE_WATCHDOG[start..end];
+        let directory = std::env::temp_dir().join(format!(
+            "ssh-tunnel-plus-gateway-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let run_case = |name: &str,
+                        config_body: &str,
+                        with_dropin_dir: bool,
+                        uid: &str,
+                        sshd_t_ok: bool|
+         -> (std::process::Output, PathBuf, PathBuf) {
+            let case_dir = directory.join(name);
+            let config = case_dir.join("sshd_config");
+            let dropin_dir = case_dir.join("sshd_config.d");
+            std::fs::create_dir_all(&case_dir).unwrap();
+            if with_dropin_dir {
+                std::fs::create_dir_all(&dropin_dir).unwrap();
+            }
+            std::fs::write(&config, config_body).unwrap();
+            // Mock sshd/systemctl/id/sudo so tests exercise real bash logic safely in temp dirs.
+            let script = format!(
+                r#"
+sshd_config="{config}"
+sshd_config_dir="{dropin_dir}"
+id() {{ printf "%s\n" "{uid}"; }}
+sudo() {{ return 1; }}
+systemctl() {{
+    if [ "$1" = "is-active" ] && [ "$3" = "ssh.service" ]; then return 0; fi
+    if [ "$1" = "reload" ] && [ "$2" = "ssh.service" ]; then printf "RELOADED\n"; return 0; fi
+    return 1
+}}
+sshd() {{
+    if [ "$1" = "-t" ]; then
+        return {sshd_t_rc}
+    fi
+    if [ "$1" = "-T" ]; then
+        val=no
+        parse_file() {{
+            while IFS= read -r l || [ -n "$l" ]; do
+                case "$l" in
+                    [Mm][Aa][Tt][Cc][Hh]" "*) break ;;
+                    [Ii][Nn][Cc][Ll][Uu][Dd][Ee]" "*sshd_config.d*)
+                        for f in "$sshd_config_dir"/*.conf; do
+                            [ -f "$f" ] && parse_file "$f"
+                            [ "$val" != "no" ] && return
+                        done ;;
+                    [Gg][Aa][Tt][Ee][Ww][Aa][Yy][Pp][Oo][Rr][Tt][Ss]" "*)
+                        val=${{l#* }}
+                        return ;;
+                esac
+            done < "$1"
+        }}
+        parse_file "$sshd_config"
+        printf "gatewayports %s\n" "$val"
+        return 0
+    fi
+    return 1
+}}
+{gateway_helpers}
+ensure_gateway_ports
+"#,
+                config = config.display(),
+                dropin_dir = dropin_dir.display(),
+                sshd_t_rc = if sshd_t_ok { 0 } else { 1 },
+            );
+            let output = Command::new("bash").args(["-c", &script]).output().unwrap();
+            (output, config, dropin_dir)
+        };
+
+        // 1. Already enabled: no changes, no reload, exit 0.
+        let (out, config, dropin_dir) = run_case(
+            "already-enabled",
+            "Include /etc/ssh/sshd_config.d/*.conf\nGatewayPorts clientspecified\n",
+            true,
+            "0",
+            true,
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("RELOADED"));
+        assert!(
+            !dropin_dir
+                .join("00-ssh-tunnel-plus-gateway-ports.conf")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "Include /etc/ssh/sshd_config.d/*.conf\nGatewayPorts clientspecified\n"
+        );
+
+        // 2. Ubuntu-style drop-in directory: creates drop-in, reloads sshd, returns 2.
+        let (out, config, dropin_dir) = run_case(
+            "dropin",
+            "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n",
+            true,
+            "0",
+            true,
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("RELOADED"));
+        assert_eq!(
+            std::fs::read_to_string(dropin_dir.join("00-ssh-tunnel-plus-gateway-ports.conf"))
+                .unwrap(),
+            "GatewayPorts clientspecified\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n"
+        );
+
+        // 3. No drop-in include, global GatewayPorts no + Match block: updates global only.
+        let (out, config, _) = run_case(
+            "direct-edit",
+            "Port 22\nGatewayPorts no\nMatch User guest\n    GatewayPorts no\n",
+            false,
+            "0",
+            true,
+        );
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("RELOADED"));
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "Port 22\nGatewayPorts clientspecified\nMatch User guest\n    GatewayPorts no\n"
+        );
+
+        // 4. Invalid sshd -t: rolls back sshd_config and removes drop-in without reloading.
+        let original = "Include /etc/ssh/sshd_config.d/*.conf\nGatewayPorts no\n";
+        let (out, config, dropin_dir) = run_case("rollback", original, true, "0", false);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("RELOADED"));
+        assert!(
+            !dropin_dir
+                .join("00-ssh-tunnel-plus-gateway-ports.conf")
+                .exists()
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("Could not enable GatewayPorts clientspecified")
+        );
+
+        // 5. Non-root without sudo: warns when not enabled, silent when already enabled.
+        let (out, config, _) = run_case("non-root-disabled", "Port 22\n", false, "1000", true);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "Port 22\n");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("root or passwordless sudo"));
+
+        let (out, _, _) = run_case(
+            "non-root-enabled",
+            "Port 22\nGatewayPorts clientspecified\n",
+            false,
+            "1000",
+            true,
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
