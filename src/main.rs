@@ -3,6 +3,7 @@
 mod settings;
 mod settings_view;
 mod startup;
+mod tray;
 mod tunnel;
 mod tunnel_view;
 mod window_state;
@@ -90,6 +91,7 @@ struct AppView {
     window_path: Option<std::path::PathBuf>,
     window_state: WindowState,
     tunnels: Entity<tunnel_view::TunnelView>,
+    _minimize_observer: tray::MinimizeObserver,
 }
 
 impl AppView {
@@ -102,17 +104,54 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut window_state = restored.unwrap_or_else(|| WindowState::capture(window));
-        window_state.update(window);
-        cx.observe_window_bounds(window, |view, window, _| view.window_state.update(window))
-            .detach();
+        if !tray::is_hidden(cx) {
+            window_state.update(window);
+        }
+        cx.observe_window_bounds(window, |view, window, cx| {
+            if !tray::is_minimized(window) && !tray::is_hidden(cx) {
+                view.window_state.update(window);
+            }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |view, visibility, window, cx| {
+            if visibility == WindowVisibility::Hidden
+                && tray::can_hide(cx)
+                && !tray::is_hidden(cx)
+                && tray::is_minimized(window)
+            {
+                view.save_window_state();
+                tray::hide_window(window, cx);
+            }
+        })
+        .detach();
+        let weak_minimize = cx.entity().downgrade();
+        let _minimize_observer = tray::observe_minimize(
+            window,
+            move |window, cx| {
+                if tray::can_hide(cx) && !tray::is_hidden(cx) && tray::is_minimized(window) {
+                    let _ = weak_minimize.update(cx, |view, _| view.save_window_state());
+                    tray::hide_window(window, cx);
+                }
+            },
+            cx,
+        );
         cx.on_app_quit(|view, cx| {
             view.save_window_state();
             view.tunnels.update(cx, |tunnels, _| tunnels.stop_all());
+            tray::shutdown(cx);
             async {}
         })
         .detach();
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
+            if tray::can_hide(cx) {
+                let _ = weak.update(cx, |view, _| {
+                    view.window_state.update(window);
+                    view.save_window_state();
+                });
+                tray::hide_window(window, cx);
+                return false;
+            }
             let _ = weak.update(cx, |view, cx| {
                 view.window_state.update(window);
                 view.save_window_state();
@@ -125,6 +164,7 @@ impl AppView {
             window_path,
             window_state,
             tunnels,
+            _minimize_observer,
         }
     }
 
@@ -188,8 +228,7 @@ fn main() {
             if let Some(handle) = window_handle.get() {
                 cx.defer(move |cx| {
                     if let Err(error) = cx.update_window(handle, |_, window, cx| {
-                        window.activate_window();
-                        cx.activate(true);
+                        tray::show_window(window, cx);
                     }) {
                         eprintln!("Couldn’t reactivate the app window: {error}");
                     }
@@ -197,6 +236,7 @@ fn main() {
             }
         }
     });
+    let main_window_handle = window_handle.clone();
     application.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(settings);
@@ -208,6 +248,45 @@ fn main() {
         })
         .detach();
 
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let tray_handle = main_window_handle.clone();
+            let tray_settings_path = preferences_path.clone();
+            if let Err(error) = tray::init(
+                move |command, cx| match command {
+                    tray::TrayCommand::Show => {
+                        if let Some(handle) = tray_handle.get()
+                            && let Err(error) = cx.update_window(handle, |_, window, cx| {
+                                tray::show_window(window, cx);
+                            })
+                        {
+                            eprintln!("Couldn’t restore the app window: {error}");
+                        }
+                    }
+                    tray::TrayCommand::OpenSettings => {
+                        if let Some(handle) = tray_handle.get() {
+                            let path = tray_settings_path.clone();
+                            if let Err(error) = cx.update_window(handle, |_, window, cx| {
+                                tray::show_window(window, cx);
+                                settings_view::preferences(path, window, cx);
+                            }) {
+                                eprintln!("Couldn’t open settings from tray: {error}");
+                            }
+                        }
+                    }
+                    tray::TrayCommand::Quit => cx.quit(),
+                },
+                cx,
+            ) {
+                eprintln!("Couldn’t initialize tray icon: {error}");
+            }
+        }
+
+        let start_hidden = startup::launched_at_login() && tray::can_hide(cx);
+        if start_hidden {
+            tray::hide_on_launch(cx);
+        }
+
         let options = WindowOptions {
             window_bounds: Some(WindowState::window_bounds(restored.as_ref(), cx)),
             window_min_size: Some(size(px(1100.), px(760.))),
@@ -215,6 +294,8 @@ fn main() {
                 title: Some("SSH Tunnel Plus — Reverse SSH tunnels".into()),
                 ..Default::default()
             }),
+            focus: !start_hidden,
+            show: !start_hidden,
             ..Default::default()
         };
         let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -239,7 +320,7 @@ fn main() {
             })
         })
         .expect("Failed to open app window");
-        window_handle.set(Some(handle));
+        main_window_handle.set(Some(handle));
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
@@ -253,6 +334,7 @@ fn main() {
             let path = preferences_path.clone();
             cx.defer(move |cx| {
                 let _ = cx.update_window(handle, |_, window, cx| {
+                    tray::show_window(window, cx);
                     settings_view::preferences(path, window, cx)
                 });
             });
@@ -266,6 +348,8 @@ fn main() {
                 MenuItem::action("Quit", Quit),
             ],
         }]);
-        cx.activate(true);
+        if !start_hidden {
+            cx.activate(true);
+        }
     });
 }

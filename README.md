@@ -64,7 +64,7 @@ The executable is unsigned. If Windows SmartScreen blocks it, review the downloa
 
 ### After opening
 
-The app enables **launch at login by default**. To change it, open **Settings…** and toggle **Start SSH Tunnel Plus when computer starts**. Individual tunnels connect at startup only when you enable that option in their profiles. Keep the app in its installed location so the startup entry continues to work.
+The app enables **launch at login** and (on macOS and Windows) **minimize to menu bar / system tray** by default. Open **Settings…** to change either preference. Individual tunnels connect at startup only when you enable that option in their profiles. Keep the app in its installed location so the startup entry continues to work.
 
 Releases include `SHA256SUMS` for checking downloaded archives. To update, quit the app, extract the newer release, and replace the old app or executable in the same location. Saved profiles live in your local app-data directory, separately from the download.
 
@@ -105,6 +105,8 @@ Keep the command in the foreground (no `&`, `nohup`, or daemon mode) so SSH Tunn
 SSH Tunnel Plus enables **launch at login** by default, including for existing profiles. Open **Settings…** in the sidebar or app menu (Command+, on macOS, Control+, elsewhere) and use **Start SSH Tunnel Plus when computer starts** to enable or disable it. The checkbox starts checked, and changes save immediately. On macOS, install the release `.app` in a permanent location (such as `/Applications`) and open it; registration requires an app bundle and macOS 13 or later. Windows registers startup for the current user, and Linux uses an XDG autostart entry. This opens the app after you sign in, then starts local commands with local startup enabled and connects tunnels with **Connect SSH when SSH Tunnel Plus opens** enabled. It does not run before login.
 
 You can also disable startup in your OS settings; SSH Tunnel Plus applies registration only on first launch or when you change its checkbox. The checkbox stores SSH Tunnel Plus’s preference; OS overrides remain in effect until you toggle it off and back on. Registration state is saved in `startup.json` alongside `settings.json`. Keep the application in its registered location; after moving the executable, remove `startup.json` and open SSH Tunnel Plus again to register the new location. Windows startup entries keep the legacy name `Portway`; Linux keeps `Portway.desktop` as its internal filename. Registration failures appear in the app and are retried the next time it opens. Linux requires a desktop environment that supports XDG autostart.
+
+On macOS and Windows, SSH Tunnel Plus also enables **Minimize to menu bar** (macOS) / **Minimize to system tray** (Windows) by default, including for existing settings files. When enabled, launching at login starts hidden in the macOS menu bar (with no Dock icon) or Windows taskbar system tray, and closing or minimizing the window hides it there while keeping tunnels and local services running. Click the menu bar or system tray icon to show the window, open **Settings…**, or **Quit SSH Tunnel Plus**. Manual launches open the window normally. When disabled, closing the window quits the app and stops its child processes.
 
 ## Behavior and limits
 

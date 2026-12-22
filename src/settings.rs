@@ -12,6 +12,7 @@ const MAX_SETTINGS_BYTES: usize = 1024 * 1024;
 pub(crate) struct Settings {
     pub(crate) profiles: Vec<crate::tunnel::Profile>,
     pub(crate) start_at_login: bool,
+    pub(crate) minimize_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -19,6 +20,7 @@ impl Default for Settings {
         Self {
             profiles: Vec::new(),
             start_at_login: true,
+            minimize_to_tray: true,
         }
     }
 }
@@ -192,6 +194,7 @@ mod tests {
             let mut settings = Settings::load(&path)?;
             assert_eq!(settings, Settings::default());
             assert!(settings.start_at_login);
+            assert!(settings.minimize_to_tray);
             assert!(path.exists());
             let missing = directory.join("missing.json");
             assert!(Settings::read(&missing).is_err());
@@ -206,6 +209,7 @@ mod tests {
                 ..crate::tunnel::Profile::default()
             });
             settings.start_at_login = false;
+            settings.minimize_to_tray = false;
             settings.save(&path)?;
             assert_eq!(Settings::load(&path)?, settings);
             let mut old_settings = serde_json::to_value(&settings)?;
@@ -213,6 +217,10 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("start_at_login");
+            old_settings
+                .as_object_mut()
+                .unwrap()
+                .remove("minimize_to_tray");
             old_settings["profiles"][0]
                 .as_object_mut()
                 .unwrap()
@@ -232,6 +240,10 @@ mod tests {
             assert!(
                 Settings::load(&path)?.start_at_login,
                 "existing users default to enabled"
+            );
+            assert!(
+                Settings::load(&path)?.minimize_to_tray,
+                "existing users default to minimize to tray/menu bar enabled"
             );
             // Old scaffold preferences still load without discarding the file on error.
             fs::write(&path, r#"{"display_name":"Lin"}"#)?;

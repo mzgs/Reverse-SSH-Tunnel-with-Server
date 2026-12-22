@@ -132,11 +132,39 @@ impl Preferences {
         self.error = result.err().map(|error| error.to_string());
         cx.notify();
     }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let result = (|| -> std::io::Result<()> {
+            let path = self
+                .path
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("Settings are unavailable"))?;
+            // Read from disk so invalid settings cannot be overwritten by this dialog.
+            let mut settings = Settings::read(path)?;
+            settings.minimize_to_tray = enabled;
+            settings.save(path)?;
+            cx.set_global(settings);
+            cx.refresh_windows();
+            crate::tray::sync(cx).map_err(|error| {
+                let location = if cfg!(target_os = "macos") {
+                    "menu bar"
+                } else {
+                    "system tray"
+                };
+                std::io::Error::other(format!(
+                    "Preference saved, but couldn’t update the {location} icon: {error}."
+                ))
+            })
+        })();
+        self.error = result.err().map(|error| error.to_string());
+        cx.notify();
+    }
 }
 
 impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let content = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -154,17 +182,53 @@ impl Render for Preferences {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("Opens automatically after you sign in. Changes are saved immediately."),
-            )
-            .child(
-                div()
-                    .id("startup-error")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(self.error.clone().unwrap_or_default())
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .children(self.error.clone()),
-            )
+            );
+        #[cfg(any(target_os = "macos", windows))]
+        let content = {
+            let (label, description) = if cfg!(target_os = "macos") {
+                (
+                    "Minimize to menu bar",
+                    "Starts hidden in the menu bar at login, and closing or minimizing hides the window and Dock icon while tunnels keep running. Use Quit to exit.",
+                )
+            } else {
+                (
+                    "Minimize to system tray",
+                    "Starts hidden in the taskbar tray at login, and closing or minimizing keeps tunnels running in the tray. Use Quit to exit.",
+                )
+            };
+            content
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt_3()
+                        .child(
+                            Checkbox::new("minimize-to-tray")
+                                .label(label)
+                                .checked(cx.global::<Settings>().minimize_to_tray)
+                                .disabled(self.path.is_none())
+                                .on_change(cx.listener(|this, enabled, _, cx| {
+                                    this.set_minimize_to_tray(*enabled, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(description),
+                )
+        };
+        content.child(
+            div()
+                .id("startup-error")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(self.error.clone().unwrap_or_default())
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .children(self.error.clone()),
+        )
     }
 }
 
@@ -387,12 +451,23 @@ mod tests {
             preferences(Some(path.clone()), window, cx);
             window.render_frame(cx);
             assert_eq!(window.find("start-at-login").checked(), Some(true));
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                assert_eq!(window.find("minimize-to-tray").checked(), Some(true));
+                window.click("minimize-to-tray", cx);
+                assert_eq!(window.find("minimize-to-tray").checked(), Some(false));
+                assert!(!Settings::read(&path).unwrap().minimize_to_tray);
+                assert!(!cx.global::<Settings>().minimize_to_tray);
+                window.click("minimize-to-tray", cx);
+                assert_eq!(window.find("minimize-to-tray").checked(), Some(true));
+                assert!(Settings::read(&path).unwrap().minimize_to_tray);
+            }
             window.click("start-at-login", cx);
             assert_eq!(window.find("start-at-login").checked(), Some(false));
             assert!(!Settings::read(&path).unwrap().start_at_login);
             assert!(!cx.global::<Settings>().start_at_login);
             crate::settings::write_json(&marker, &true).unwrap();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 if window.find("start-at-login").focused() == Some(true) {
                     break;
                 }
@@ -405,6 +480,11 @@ mod tests {
             std::fs::write(&path, "invalid JSON").unwrap();
             window.click("start-at-login", cx);
             assert_eq!(window.find("start-at-login").checked(), Some(true));
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                window.click("minimize-to-tray", cx);
+                assert_eq!(window.find("minimize-to-tray").checked(), Some(true));
+            }
             assert!(!window.find("startup-error").label().unwrap().is_empty());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid JSON");
             window.click("close-settings", cx);
@@ -417,6 +497,12 @@ mod tests {
             assert_eq!(window.find("start-at-login").disabled(), Some(true));
             window.click("start-at-login", cx);
             assert!(cx.global::<Settings>().start_at_login);
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                assert_eq!(window.find("minimize-to-tray").disabled(), Some(true));
+                window.click("minimize-to-tray", cx);
+                assert!(cx.global::<Settings>().minimize_to_tray);
+            }
             window.press("escape", cx);
         })
         .unwrap();
