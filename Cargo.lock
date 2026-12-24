@@ -6059,7 +6059,7 @@ dependencies = [
 
 [[package]]
 name = "reverse-ssh-tunnel-with-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",
