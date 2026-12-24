@@ -206,14 +206,37 @@ impl TunnelView {
         if self.services.get(&profile.id).is_some_and(Session::active) {
             return true;
         }
+        if self.stopping_services.contains(&profile.id) {
+            return false;
+        }
+        if profile.local_command.trim().is_empty() {
+            self.error = Some(format!(
+                "{}: Enter a local service command first.",
+                profile.name
+            ));
+            return false;
+        }
         self.existing_services.remove(&profile.id);
+        let mut replaced_existing = false;
         if profile.local_port_is_open() {
             self.services.remove(&profile.id);
-            self.existing_services.insert(profile.id);
-            return true;
+            if let Err(error) = profile.stop_local_listener() {
+                if profile.local_port_is_open() {
+                    self.existing_services.insert(profile.id);
+                }
+                self.error = Some(format!("{}: {error}", profile.name));
+                return false;
+            }
+            replaced_existing = true;
         }
         match Session::start_local(profile) {
-            Ok(service) => {
+            Ok(mut service) => {
+                if replaced_existing {
+                    service.logs.push_front(format!(
+                        "Stopped existing listener on {}:{}.",
+                        profile.local_host, profile.local_port
+                    ));
+                }
                 self.services.insert(profile.id, service);
                 true
             }
@@ -567,7 +590,7 @@ impl TunnelView {
         };
         let log_text = if existing_service {
             format!(
-                "Local service already listening on {}:{}. Start command skipped.\n\n{log_text}",
+                "External process listening on {}:{}.\n\n{log_text}",
                 profile.local_host, profile.local_port
             )
         } else {
@@ -1206,27 +1229,99 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn open_local_port_skips_command_and_still_connects_ssh(cx: &mut TestAppContext) {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let profile = Profile {
+    fn open_local_port_replaces_external_listener_and_protects_self(cx: &mut TestAppContext) {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut external = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tunnel::tests::stops_an_external_listener_without_stopping_other_ports",
+                "--nocapture",
+            ])
+            .env("SSH_TUNNEL_PLUS_TEST_LISTENER", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(external.stdout.take().unwrap());
+        let mut line = String::new();
+        let external_port = loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap();
+            assert!(read > 0, "External test listener exited early");
+            if let Some((_, port)) = line.split_once("SSH_TUNNEL_PLUS_TEST_PORT=") {
+                break port.trim().parse::<u16>().unwrap();
+            }
+        };
+        let ssh_guard = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let command = if cfg!(windows) {
+            "ping -n 61 127.0.0.1 >NUL"
+        } else {
+            "sleep 60"
+        };
+        let replaceable = Profile {
             id: 1,
-            name: "Existing local service".into(),
+            name: "Replaceable local service".into(),
             server: "127.0.0.1".into(),
-            ssh_port: listener.local_addr().unwrap().port(),
+            ssh_port: ssh_guard.local_addr().unwrap().port(),
+            user: "deploy".into(),
+            local_host: "127.0.0.1".into(),
+            local_port: external_port,
+            local_command: command.into(),
+            autostart: true,
+            ..Profile::default()
+        };
+        assert!(replaceable.local_port_is_open());
+        let view = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Settings {
+                profiles: vec![replaceable.clone()],
+                ..Settings::default()
+            });
+            cx.new(|cx| TunnelView::new(None, None, cx))
+        });
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                assert!(view.error.is_none(), "{:?}", view.error);
+                assert!(!view.existing_services.contains(&1));
+                assert!(view.services[&1].active());
+                assert!(
+                    view.services[&1]
+                        .logs
+                        .iter()
+                        .any(|entry| entry.contains("Stopped existing listener")),
+                    "{:?}",
+                    view.services[&1].logs
+                );
+                assert!(view.sessions[&1].active());
+                view.stop_all();
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while external.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "External local listener was not stopped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // A listener owned by SSH Tunnel Plus itself must still be refused safely.
+        let protected = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let profile = Profile {
+            id: 2,
+            name: "Protected local service".into(),
+            server: "127.0.0.1".into(),
+            ssh_port: ssh_guard.local_addr().unwrap().port(),
             user: "deploy".into(),
             local_host: "localhost".into(),
-            local_port: listener.local_addr().unwrap().port(),
-            local_command: if cfg!(windows) {
-                "ping -n 61 127.0.0.1 >NUL"
-            } else {
-                "sleep 60"
-            }
-            .into(),
+            local_port: protected.local_addr().unwrap().port(),
+            local_command: command.into(),
             autostart: true,
             ..Profile::default()
         };
         let view = cx.update(|cx| {
-            gpui_kit::init(cx);
             cx.set_global(Settings {
                 profiles: vec![profile.clone()],
                 ..Settings::default()
@@ -1245,39 +1340,25 @@ mod tests {
             let button = window.find("toggle-local-service");
             assert_eq!(button.label(), Some("Stop service"));
             assert_ne!(button.disabled(), Some(true));
-            window.click("toggle-local-service", cx);
         })
         .unwrap();
-        cx.run_until_parked();
         cx.update(|cx| {
             view.update(cx, |view, _| {
-                assert!(view.stopping_services.is_empty());
                 assert!(view.error.as_ref().unwrap().contains("Refusing"));
-                assert!(
-                    view.services.is_empty(),
-                    "An open port must skip the command"
-                );
-                assert!(view.existing_services.contains(&1));
-                assert!(view.sessions[&1].active());
-                view.stop_all();
-                assert!(!view.sessions[&1].active());
+                assert!(view.services.is_empty());
+                assert!(view.sessions.is_empty());
+                assert!(view.existing_services.contains(&2));
             })
         });
-        assert!(
-            profile.local_port_is_open(),
-            "An existing service is not owned by SSH Tunnel Plus"
-        );
-        drop(listener);
+        assert!(profile.local_port_is_open());
+        drop(protected);
         cx.update(|cx| {
             view.update(cx, |view, _| {
                 assert!(view.start_service(&profile));
-                assert!(!view.existing_services.contains(&1));
-                assert!(
-                    view.services[&1].active(),
-                    "A closed port must start the command"
-                );
+                assert!(!view.existing_services.contains(&2));
+                assert!(view.services[&2].active());
                 view.stop_all();
-                assert!(!view.services[&1].active());
+                assert!(!view.services[&2].active());
             })
         });
     }

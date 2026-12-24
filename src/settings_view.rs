@@ -387,7 +387,7 @@ impl Render for ProfileForm {
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Leave blank to use default keys or your SSH agent. Load encrypted keys with ssh-add."))
             .child(div().border_t_1().border_color(cx.theme().border).pt_3().flex().gap_3().child(self.field(5, "Local host")).child(self.field(6, "Local port")).child(self.field(7, "Remote port")))
             .child(self.field(8, "Local service command (optional)"))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Runs before SSH connects or when you start the service, unless the local port is already listening. Use a foreground command; include cd to your project folder. Leave blank to start the service yourself."))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Runs before SSH connects or when you start the service, stopping any existing listener on the local port first. Use a foreground command; include cd to your project folder. Leave blank to start the service yourself."))
             .child(Checkbox::new("autostart-local").label("Start local service when SSH Tunnel Plus opens").checked(self.profile.local_autostart).on_change(cx.listener(|this, value, _, cx| { this.profile.local_autostart = *value; cx.notify(); })))
             .child(Checkbox::new("autostart-ssh").label("Connect SSH when SSH Tunnel Plus opens").checked(self.profile.autostart).on_change(cx.listener(|this, value, _, cx| { this.profile.autostart = *value; cx.notify(); })))
             .child(Checkbox::new("public-access").label("Allow public access on the SSH server").checked(self.profile.public).on_change(cx.listener(|this, value, _, cx| { this.profile.public = *value; cx.notify(); })))
