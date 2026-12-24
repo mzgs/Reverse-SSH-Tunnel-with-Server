@@ -117,51 +117,351 @@ fn spawn_winget_installer() -> io::Result<Session> {
     }
 }
 
-// Cleanup is requested only when forwarding fails, and targets SSH sessions on this port.
+// Cleanup is requested only when forwarding fails, and targets stale tunnels or loopback proxies on this port.
 const REMOTE_WATCHDOG: &str = r#"exec bash -c '
 parent=$PPID
 [ "$parent" -gt 1 ] && kill -0 "$parent" || exit 1
 command -v ps >/dev/null || exit 1
 cleanup_remote_port() {
     port=$1
+    mode=${2:-public}
     if [ "$port" = "${SSH_CONNECTION##* }" ]; then
         printf "%s\n" "Refusing to stop the SSH server listening on port $port." >&2
         return 1
     fi
-    pids=
-    if command -v ss >/dev/null; then
-        listing=$(ss -H -ltnp "sport = :$port") || return 1
-        while [[ $listing =~ pid=([0-9]+) ]]; do
-            pids="$pids ${BASH_REMATCH[1]}"
-            listing=${listing#*"pid=${BASH_REMATCH[1]}"}
+    local -a run_priv=()
+    local has_priv=0
+    if [ "$(id -u)" -eq 0 ]; then
+        has_priv=1
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        run_priv=(sudo -n)
+        has_priv=1
+    fi
+    in_list() {
+        local needle=$1 item
+        shift
+        for item in "$@"; do
+            [ "$item" = "$needle" ] && return 0
         done
+        return 1
+    }
+    is_loopback_socket_proxy() {
+        local cmd=$1 i=1 tok target
+        local -a words
+        read -r -a words <<< "$cmd"
+        [ "${#words[@]}" -ge 2 ] || return 1
+        case "${words[0]}" in
+            systemd-socket-proxyd|*/systemd-socket-proxyd) ;;
+            *) return 1 ;;
+        esac
+        while [ "$i" -lt "${#words[@]}" ]; do
+            tok=${words[$i]}
+            case "$tok" in
+                --) i=$((i + 1)); break ;;
+                --exit-idle-time|--connections-max|-c) i=$((i + 2)); continue ;;
+                -*) i=$((i + 1)); continue ;;
+                *) break ;;
+            esac
+        done
+        [ "$i" -eq $((${#words[@]} - 1)) ] || return 1
+        target=${words[$i]}
+        case "$target" in
+            "127.0.0.1:$port"|"localhost:$port"|"[::1]:$port"|"::1:$port") return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    is_loopback_socat() {
+        local cmd=$1 i=1 tok lower has_listen=0 has_target=0 pos=0 opts_done=0
+        local re_listen="^tcp[46]?-(listen|l):${port}(,|$)"
+        local re_target="^tcp[46]?:(127\.0\.0\.1|localhost|\[::1\]):${port}(,|$)"
+        local -a words
+        read -r -a words <<< "$cmd"
+        [ "${#words[@]}" -ge 3 ] || return 1
+        case "${words[0]}" in
+            socat|*/socat) ;;
+            *) return 1 ;;
+        esac
+        while [ "$i" -lt "${#words[@]}" ]; do
+            tok=${words[$i]}
+            if [ "$opts_done" -eq 0 ]; then
+                case "$tok" in
+                    --) opts_done=1; i=$((i + 1)); continue ;;
+                    -[bTLlt]) i=$((i + 2)); continue ;;
+                    -*) i=$((i + 1)); continue ;;
+                esac
+            fi
+            pos=$((pos + 1))
+            lower=$(printf "%s" "$tok" | tr "[:upper:]" "[:lower:]")
+            if [[ "$lower" =~ $re_listen ]]; then
+                has_listen=1
+            elif [[ "$lower" =~ $re_target ]]; then
+                has_target=1
+            else
+                return 1
+            fi
+            i=$((i + 1))
+        done
+        [ "$pos" -eq 2 ] && [ "$has_listen" -eq 1 ] && [ "$has_target" -eq 1 ]
+    }
+    service_exec_matches() {
+        local unit=$1 matcher=$2 out prop argv exec_seen=0 exec_ok=1
+        out=$(systemctl show -p ExecStart "$unit" 2>/dev/null) || return 1
+        while IFS= read -r prop; do
+            case "$prop" in
+                ExecStart=*)
+                    exec_seen=1
+                    if [[ "$prop" == *"argv[]="* ]]; then
+                        argv=${prop#*argv\[\]=}
+                        argv=${argv%% ; *}
+                        "$matcher" "$argv" || exec_ok=0
+                    else
+                        exec_ok=0
+                    fi ;;
+            esac
+        done <<< "$out"
+        [ "$exec_seen" -eq 1 ] && [ "$exec_ok" -eq 1 ]
+    }
+    cgroup_service_unit() {
+        local cgfile="${proc_root:-/proc}/$1/cgroup" cgline unit=
+        [ -r "$cgfile" ] || return 1
+        while IFS= read -r cgline; do
+            case "$cgline" in
+                */*.service) unit=${cgline##*/} ;;
+            esac
+        done < "$cgfile"
+        [ -n "$unit" ] && printf "%s\n" "$unit"
+    }
+    local -a pids=() kill_pids=() proxy_pids=() socket_units=() socket_services=() proxy_services=()
+    local sockets_checked=0 sockets_status=1
+    find_systemd_proxy_units() {
+        if [ "$sockets_checked" -eq 1 ]; then
+            return "$sockets_status"
+        fi
+        sockets_checked=1
+        if ! command -v systemctl >/dev/null 2>&1; then
+            sockets_status=1
+            return 1
+        fi
+        local s_listing s_line listen unit activates show_out prop listen_val triggers has_tcp_port other_listen
+        local found_any=0
+        s_listing=$(systemctl list-sockets --no-legend --no-pager 2>/dev/null) || {
+            sockets_status=1
+            return 1
+        }
+        while IFS= read -r s_line; do
+            [ -n "$s_line" ] || continue
+            read -r listen unit activates _ <<< "$s_line"
+            case "$listen" in
+                /*|@*) continue ;;
+                "$port"|*":$port") ;;
+                *) continue ;;
+            esac
+            if [ "$mode" = private ]; then
+                case "$listen" in
+                    "127.0.0.1:$port"|"0.0.0.0:$port"|"*:$port"|"[::]:$port"|"[::ffff:127.0.0.1]:$port"|"[::ffff:0.0.0.0]:$port"|"$port") ;;
+                    *) continue ;;
+                esac
+            fi
+            case "$unit" in
+                *.socket) ;;
+                *) continue ;;
+            esac
+            show_out=$(systemctl show -p Listen,Triggers "$unit" 2>/dev/null) || continue
+            has_tcp_port=0
+            other_listen=0
+            triggers=
+            while IFS= read -r prop; do
+                case "$prop" in
+                    Listen=*)
+                        listen_val=${prop#Listen=}
+                        case "$listen_val" in
+                            "$port (Stream)"|*":$port (Stream)") has_tcp_port=1 ;;
+                            *) other_listen=1 ;;
+                        esac ;;
+                    Triggers=*)
+                        triggers=${prop#Triggers=} ;;
+                esac
+            done <<< "$show_out"
+            [ "$has_tcp_port" -eq 1 ] || continue
+            found_any=1
+            case "$unit" in
+                ssh.socket|sshd.socket)
+                    printf "%s\n" "Refusing to stop the main SSH server ($unit)." >&2
+                    sockets_status=2
+                    return 2 ;;
+            esac
+            if [ "$other_listen" -ne 0 ]; then
+                printf "%s\n" "Port $port belongs to a non-tunnel process; automatic cleanup refused (systemd socket $unit)." >&2
+                sockets_status=2
+                return 2
+            fi
+            if [ -z "$activates" ] || [ "$activates" = "-" ]; then
+                activates=$triggers
+            fi
+            case "$activates" in
+                *" "*|""|-)
+                    printf "%s\n" "Port $port belongs to a non-tunnel process; automatic cleanup refused (systemd socket $unit)." >&2
+                    sockets_status=2
+                    return 2 ;;
+                *.service) ;;
+                *)
+                    printf "%s\n" "Port $port belongs to a non-tunnel process; automatic cleanup refused (systemd socket $unit)." >&2
+                    sockets_status=2
+                    return 2 ;;
+            esac
+            if ! service_exec_matches "$activates" is_loopback_socket_proxy; then
+                printf "%s\n" "Port $port belongs to a non-tunnel process; automatic cleanup refused (systemd unit $unit -> $activates)." >&2
+                sockets_status=2
+                return 2
+            fi
+            if ! in_list "$unit" "${socket_units[@]}"; then
+                socket_units+=("$unit")
+                socket_services+=("$activates")
+            fi
+        done <<< "$s_listing"
+        if [ "$found_any" -eq 1 ]; then
+            sockets_status=0
+        else
+            sockets_status=1
+        fi
+        return "$sockets_status"
+    }
+    local listing line local_addr rest matched_listing=0 pid
+    if command -v ss >/dev/null; then
+        listing=$("${run_priv[@]}" ss -H -ltnp "sport = :$port") || return 1
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            read -r _ _ _ local_addr _ <<< "$line"
+            if [ "$mode" = private ]; then
+                case "$local_addr" in
+                    "127.0.0.1:$port"|"127.0.0.1%"*":$port"|"0.0.0.0:$port"|"*:$port"|"[::]:$port"|"[::ffff:127.0.0.1]:$port"|"[::ffff:0.0.0.0]:$port") ;;
+                    *) continue ;;
+                esac
+            fi
+            matched_listing=1
+            rest=$line
+            while [[ $rest =~ pid=([0-9]+) ]]; do
+                in_list "${BASH_REMATCH[1]}" "${pids[@]}" || pids+=("${BASH_REMATCH[1]}")
+                rest=${rest#*"pid=${BASH_REMATCH[1]}"}
+            done
+        done <<< "$listing"
     elif command -v lsof >/dev/null; then
-        pids=$(lsof -nP -t -a -iTCP:"$port" -sTCP:LISTEN)
+        listing=$("${run_priv[@]}" lsof -nP -t -a -iTCP:"$port" -sTCP:LISTEN)
+        for pid in $listing; do
+            in_list "$pid" "${pids[@]}" || pids+=("$pid")
+        done
     else
         printf "%s\n" "Automatic port cleanup requires ss or lsof on the server." >&2
         return 1
     fi
-    if [ -z "$pids" ]; then
-        printf "%s\n" "No listener PID could be identified on port $port. Check server permissions and forwarding policy." >&2
-        return 1
+    if [ "${#pids[@]}" -eq 0 ]; then
+        if [ "$matched_listing" -eq 1 ]; then
+            find_systemd_proxy_units
+            case $? in
+                0)
+                    if [ "$has_priv" -ne 1 ]; then
+                        printf "%s\n" "Port $port is held by legacy tunnel proxy ${socket_units[0]} (${socket_services[0]}), but automatic cleanup requires root or passwordless sudo." >&2
+                        return 1
+                    fi ;;
+                2) return 1 ;;
+                *)
+                    printf "%s\n" "No listener PID could be identified on port $port. Check server permissions and forwarding policy." >&2
+                    return 1 ;;
+            esac
+        else
+            printf "%s\n" "No listener PID could be identified on port $port. Check server permissions and forwarding policy." >&2
+            return 1
+        fi
     fi
-    for pid in $pids; do
-        if ! [[ $pid =~ ^[0-9]+$ ]] || [ "$pid" -le 1 ] || [ "$pid" -eq "$parent" ]; then
+    # Validate every listener before stopping anything so a shared port with a real service is untouched.
+    local process svc rc
+    for pid in "${pids[@]}"; do
+        if ! [[ $pid =~ ^[0-9]+$ ]] || [ "$pid" -lt 1 ] || [ "$pid" -eq "$parent" ]; then
             printf "%s\n" "Refusing to stop an invalid or current SSH process." >&2
             return 1
+        fi
+        if [ "$pid" -eq 1 ]; then
+            find_systemd_proxy_units
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                continue
+            elif [ "$rc" -eq 2 ]; then
+                return 1
+            else
+                printf "%s\n" "Refusing to stop an invalid or current SSH process." >&2
+                return 1
+            fi
         fi
         process=$(ps -ww -p "$pid" -o args=) || continue
         case "$process" in
             *"[listener]"*|sshd:\ /*|sshd-session:\ /*)
                 printf "%s\n" "Refusing to stop the main SSH server." >&2
                 return 1 ;;
-            sshd:\ *|sshd-session:\ *) ;;
+            sshd:\ *|sshd-session:\ *)
+                kill_pids+=("$pid") ;;
             *)
-                printf "%s\n" "Port $port belongs to a non-tunnel process; automatic cleanup refused." >&2
-                return 1 ;;
+                if is_loopback_socket_proxy "$process"; then
+                    find_systemd_proxy_units
+                    rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 1
+                    fi
+                    svc=$(cgroup_service_unit "$pid" || true)
+                    if [ -n "$svc" ] && in_list "$svc" "${socket_services[@]}"; then
+                        :
+                    elif [ -n "$svc" ] && [ "$svc" != ssh.service ] && [ "$svc" != sshd.service ] && command -v systemctl >/dev/null 2>&1 && service_exec_matches "$svc" is_loopback_socket_proxy; then
+                        in_list "$svc" "${proxy_services[@]}" || proxy_services+=("$svc")
+                    elif [ "${#socket_units[@]}" -gt 0 ] && [ ! -r "${proc_root:-/proc}/$pid/cgroup" ]; then
+                        :
+                    else
+                        proxy_pids+=("$pid")
+                    fi
+                elif is_loopback_socat "$process"; then
+                    svc=$(cgroup_service_unit "$pid" || true)
+                    if [ -n "$svc" ] && [ "$svc" != ssh.service ] && [ "$svc" != sshd.service ] && command -v systemctl >/dev/null 2>&1 && service_exec_matches "$svc" is_loopback_socat; then
+                        in_list "$svc" "${proxy_services[@]}" || proxy_services+=("$svc")
+                    else
+                        proxy_pids+=("$pid")
+                    fi
+                else
+                    printf "%s\n" "Port $port belongs to a non-tunnel process; automatic cleanup refused (pid $pid: ${process:0:200})." >&2
+                    return 1
+                fi ;;
         esac
-        kill -TERM "$pid" || return 1
+    done
+    if [ "${#socket_units[@]}" -gt 0 ] || [ "${#proxy_services[@]}" -gt 0 ]; then
+        if [ "$has_priv" -ne 1 ]; then
+            printf "%s\n" "Port $port is held by a legacy systemd tunnel proxy, but automatic cleanup requires root or passwordless sudo." >&2
+            return 1
+        fi
+        local idx sock
+        for ((idx = 0; idx < ${#socket_units[@]}; idx++)); do
+            sock=${socket_units[$idx]}
+            svc=${socket_services[$idx]}
+            "${run_priv[@]}" systemctl stop "$sock" || return 1
+            if [ -n "$svc" ]; then
+                "${run_priv[@]}" systemctl stop "$svc" || return 1
+            fi
+            "${run_priv[@]}" systemctl disable "$sock" >/dev/null 2>&1 || true
+            if [ -n "$svc" ]; then
+                "${run_priv[@]}" systemctl disable "$svc" >/dev/null 2>&1 || true
+            fi
+            printf "%s\n" "Stopped and disabled legacy tunnel proxy $sock ($svc) on remote port $port."
+        done
+        for svc in "${proxy_services[@]}"; do
+            "${run_priv[@]}" systemctl stop "$svc" || return 1
+            "${run_priv[@]}" systemctl disable "$svc" >/dev/null 2>&1 || true
+            printf "%s\n" "Stopped and disabled legacy tunnel proxy $svc on remote port $port."
+        done
+    fi
+    for pid in "${kill_pids[@]}"; do
+        "${run_priv[@]}" kill -TERM "$pid" || return 1
         printf "%s\n" "Stopped old SSH tunnel $pid on remote port $port."
+    done
+    for pid in "${proxy_pids[@]}"; do
+        "${run_priv[@]}" kill -0 "$pid" 2>/dev/null || continue
+        "${run_priv[@]}" kill -TERM "$pid" || return 1
+        printf "%s\n" "Stopped legacy tunnel proxy $pid on remote port $port."
     done
 }
 reload_sshd() {
@@ -297,7 +597,7 @@ fi
 printf "%s\n" SSH_TUNNEL_PLUS_WATCHDOG_READY
 while IFS= read -r -t 45 heartbeat; do
     if [ "$heartbeat" = cleanup ]; then
-        cleanup_remote_port "$1"
+        cleanup_remote_port "$1" "$2"
         break
     fi
 done
@@ -1501,6 +1801,9 @@ mod tests {
             let script = format!(
                 r#"
 parent=999999
+id() {{ printf "0\n"; }}
+sudo() {{ return 1; }}
+systemctl() {{ return 1; }}
 ss() {{ printf "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((sshd,pid=%s,fd=5))\n" "$TEST_PID"; }}
 ps() {{ printf "%s\n" "$TEST_PROCESS"; }}
 kill() {{ printf "signal:%s:%s\n" "$1" "$2"; }}
@@ -1524,7 +1827,331 @@ cleanup_remote_port 8080
                 allowed,
                 "{process}: {output:?}"
             );
+            if process == "python app.py" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("non-tunnel process; automatic cleanup refused")
+                        && stderr.contains("pid 123456: python app.py"),
+                    "{stderr}"
+                );
+            }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_remote_cleanup_autofixes_legacy_loopback_proxies_and_protects_unrelated_services() {
+        let start = REMOTE_WATCHDOG.find("cleanup_remote_port() {").unwrap();
+        let end = REMOTE_WATCHDOG.find("reload_sshd() {").unwrap();
+        let cleanup = &REMOTE_WATCHDOG[start..end];
+        let proc_dir =
+            std::env::temp_dir().join(format!("ssh-tunnel-plus-proc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc_dir);
+        std::fs::create_dir_all(proc_dir.join("1155563")).unwrap();
+        std::fs::write(
+            proc_dir.join("1155563/cgroup"),
+            "0::/system.slice/tunnel-12017.service\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(proc_dir.join("22222")).unwrap();
+        std::fs::write(
+            proc_dir.join("22222/cgroup"),
+            "0::/system.slice/tunnel-socat.service\n",
+        )
+        .unwrap();
+
+        let action_log = proc_dir.join("actions.log");
+        let run_cleanup = |mode: &str,
+                           uid: &str,
+                           ss_out: &str,
+                           ps_cases: &str,
+                           sockets_out: &str,
+                           show_cases: &str|
+         -> (std::process::Output, String) {
+            let _ = std::fs::remove_file(&action_log);
+            let script = format!(
+                r#"
+parent=999999
+proc_root="{proc_root}"
+id() {{ printf "%s\n" "{uid}"; }}
+sudo() {{ return 1; }}
+ss() {{ printf "%s" "$TEST_SS"; }}
+ps() {{
+    case "$3" in
+        {ps_cases}
+        *) return 1 ;;
+    esac
+}}
+kill() {{
+    if [ "$1" = "-0" ]; then return 0; fi
+    printf "signal:%s:%s\n" "$1" "$2" >> "$ACTION_LOG"
+}}
+systemctl() {{
+    case "$1" in
+        list-sockets) printf "%s" "$TEST_SOCKETS" ;;
+        show)
+            case "$4" in
+                {show_cases}
+                *) return 1 ;;
+            esac ;;
+        stop|disable) printf "systemctl:%s:%s\n" "$1" "$2" >> "$ACTION_LOG" ;;
+        *) return 1 ;;
+    esac
+}}
+{cleanup}
+cleanup_remote_port 12017 {mode}
+"#,
+                proc_root = proc_dir.display(),
+            );
+            let out = Command::new("bash")
+                .args(["-c", &script])
+                .env("ACTION_LOG", &action_log)
+                .env("TEST_SS", ss_out)
+                .env("TEST_SOCKETS", sockets_out)
+                .env("SSH_CONNECTION", "127.0.0.1 1234 127.0.0.1 22")
+                .output()
+                .unwrap();
+            let actions = std::fs::read_to_string(&action_log).unwrap_or_default();
+            (out, actions)
+        };
+
+        let tunnel_socket_list = "10.0.0.246:12017 tunnel-12017.socket tunnel-12017.service\n";
+        let tunnel_show_cases = r#"
+        tunnel-12017.socket)
+            printf "Listen=10.0.0.246:12017 (Stream)\nTriggers=tunnel-12017.service\n" ;;
+        tunnel-12017.service)
+            printf "ExecStart={ path=/usr/lib/systemd/systemd-socket-proxyd ; argv[]=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:12017 ; ignore_errors=no }\n" ;;
+        "#;
+
+        // 1. Active systemd-socket-proxyd + PID 1 systemd (exact VPS conflict): stops socket before service, disables both.
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            "LISTEN 0 4096 10.0.0.246:12017 0.0.0.0:* users:((\"systemd-socket-\",pid=1155563,fd=3),(\"systemd\",pid=1,fd=144))\n",
+            "1155563) printf '/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:12017\\n' ;;",
+            tunnel_socket_list,
+            tunnel_show_cases,
+        );
+        assert!(out.status.success(), "{out:?}");
+        let stop_sock = actions.find("systemctl:stop:tunnel-12017.socket").unwrap();
+        let stop_svc = actions.find("systemctl:stop:tunnel-12017.service").unwrap();
+        assert!(
+            stop_sock < stop_svc,
+            "socket must stop before service: {actions}"
+        );
+        assert!(
+            actions.contains("systemctl:disable:tunnel-12017.socket"),
+            "{actions}"
+        );
+        assert!(
+            !actions.contains("signal:"),
+            "must not kill PID 1 or managed proxy: {actions}"
+        );
+
+        // 2. Idle socket-activated proxy (only PID 1 systemd listening): still stops and disables it.
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            "LISTEN 0 4096 10.0.0.246:12017 0.0.0.0:* users:((\"systemd\",pid=1,fd=144))\n",
+            "",
+            tunnel_socket_list,
+            tunnel_show_cases,
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(actions.contains("systemctl:stop:tunnel-12017.socket"));
+        assert!(actions.contains("systemctl:disable:tunnel-12017.socket"));
+
+        // 3. Both legacy proxy on 10.0.0.246 and stale sshd on 127.0.0.1: public mode cleans both; private mode cleans only sshd.
+        let both_ss = concat!(
+            "LISTEN 0 4096 10.0.0.246:12017 0.0.0.0:* users:((\"systemd-socket-\",pid=1155563,fd=3),(\"systemd\",pid=1,fd=144))\n",
+            "LISTEN 0 128 127.0.0.1:12017 0.0.0.0:* users:((\"sshd\",pid=999001,fd=5))\n",
+        );
+        let both_ps = r#"
+        1155563) printf "/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:12017\n" ;;
+        999001) printf "sshd: root@notty\n" ;;
+        "#;
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            both_ss,
+            both_ps,
+            tunnel_socket_list,
+            tunnel_show_cases,
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            actions.contains("systemctl:stop:tunnel-12017.socket"),
+            "{actions}"
+        );
+        assert!(actions.contains("signal:-TERM:999001"), "{actions}");
+
+        let (out, actions) = run_cleanup(
+            "private",
+            "0",
+            both_ss,
+            both_ps,
+            tunnel_socket_list,
+            tunnel_show_cases,
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            !actions.contains("systemctl:stop:"),
+            "private mode must keep external proxy: {actions}"
+        );
+        assert!(actions.contains("signal:-TERM:999001"), "{actions}");
+
+        // 4. Shared port with a real non-tunnel service on 127.0.0.1: refuses everything before touching systemd.
+        let real_service_ss = concat!(
+            "LISTEN 0 4096 10.0.0.246:12017 0.0.0.0:* users:((\"systemd-socket-\",pid=1155563,fd=3),(\"systemd\",pid=1,fd=144))\n",
+            "LISTEN 0 128 127.0.0.1:12017 0.0.0.0:* users:((\"python3\",pid=55555,fd=4))\n",
+        );
+        let real_service_ps = r#"
+        1155563) printf "/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:12017\n" ;;
+        55555) printf "python3 -m uvicorn app:app --port 12017\n" ;;
+        "#;
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            real_service_ss,
+            real_service_ps,
+            tunnel_socket_list,
+            tunnel_show_cases,
+        );
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            actions.is_empty(),
+            "must not stop anything on refusal: {actions}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("pid 55555: python3 -m uvicorn"),
+            "{out:?}"
+        );
+
+        // 5. Unrelated, multi-port, or wrong-target systemd sockets are refused.
+        for (label, sockets, show) in [
+            (
+                "non-proxy service",
+                "0.0.0.0:12017 app.socket app.service\n",
+                r#"
+                app.socket) printf "Listen=0.0.0.0:12017 (Stream)\nTriggers=app.service\n" ;;
+                app.service) printf "ExecStart={ path=/usr/bin/app ; argv[]=/usr/bin/app --serve ; ignore_errors=no }\n" ;;
+                "#,
+            ),
+            (
+                "multi-port socket",
+                "0.0.0.0:12017 multi.socket multi.service\n",
+                r#"
+                multi.socket) printf "Listen=0.0.0.0:12017 (Stream)\nListen=0.0.0.0:9000 (Stream)\nTriggers=multi.service\n" ;;
+                multi.service) printf "ExecStart={ path=/usr/lib/systemd/systemd-socket-proxyd ; argv[]=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:12017 ; ignore_errors=no }\n" ;;
+                "#,
+            ),
+            (
+                "wrong proxy target port",
+                "0.0.0.0:12017 proxy.socket proxy.service\n",
+                r#"
+                proxy.socket) printf "Listen=0.0.0.0:12017 (Stream)\nTriggers=proxy.service\n" ;;
+                proxy.service) printf "ExecStart={ path=/usr/lib/systemd/systemd-socket-proxyd ; argv[]=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8000 ; ignore_errors=no }\n" ;;
+                "#,
+            ),
+            (
+                "non-loopback proxy target",
+                "0.0.0.0:12017 proxy.socket proxy.service\n",
+                r#"
+                proxy.socket) printf "Listen=0.0.0.0:12017 (Stream)\nTriggers=proxy.service\n" ;;
+                proxy.service) printf "ExecStart={ path=/usr/lib/systemd/systemd-socket-proxyd ; argv[]=/usr/lib/systemd/systemd-socket-proxyd 10.0.0.5:12017 ; ignore_errors=no }\n" ;;
+                "#,
+            ),
+        ] {
+            let (out, actions) = run_cleanup(
+                "public",
+                "0",
+                "LISTEN 0 4096 0.0.0.0:12017 0.0.0.0:* users:((\"systemd\",pid=1,fd=144))\n",
+                "",
+                sockets,
+                show,
+            );
+            assert!(!out.status.success(), "{label}: {out:?}");
+            assert!(actions.is_empty(), "{label}: {actions}");
+        }
+
+        // 6. Non-root without sudo: reports clear privilege error when ss hides PIDs.
+        let (out, actions) = run_cleanup(
+            "public",
+            "1000",
+            "LISTEN 0 4096 10.0.0.246:12017 0.0.0.0:*\n",
+            "",
+            tunnel_socket_list,
+            tunnel_show_cases,
+        );
+        assert!(!out.status.success(), "{out:?}");
+        assert!(actions.is_empty(), "{actions}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("tunnel-12017.socket") && stderr.contains("root or passwordless sudo"),
+            "{stderr}"
+        );
+
+        // 7. Loopback socat (systemd-managed and standalone) is autofixed; non-loopback socat is refused.
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            "LISTEN 0 128 0.0.0.0:12017 0.0.0.0:* users:((\"socat\",pid=22222,fd=5))\n",
+            "22222) printf '/usr/bin/socat TCP-LISTEN:12017,fork,reuseaddr TCP:127.0.0.1:12017\\n' ;;",
+            "",
+            r#"tunnel-socat.service) printf "ExecStart={ path=/usr/bin/socat ; argv[]=/usr/bin/socat TCP-LISTEN:12017,fork,reuseaddr TCP:127.0.0.1:12017 ; ignore_errors=no }\n" ;;"#,
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            actions.contains("systemctl:stop:tunnel-socat.service"),
+            "{actions}"
+        );
+        assert!(
+            actions.contains("systemctl:disable:tunnel-socat.service"),
+            "{actions}"
+        );
+
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            "LISTEN 0 128 0.0.0.0:12017 0.0.0.0:* users:((\"socat\",pid=33333,fd=5))\n",
+            "33333) printf 'socat TCP4-LISTEN:12017,fork TCP4:127.0.0.1:12017\\n' ;;",
+            "",
+            "",
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert!(actions.contains("signal:-TERM:33333"), "{actions}");
+
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            "LISTEN 0 128 0.0.0.0:12017 0.0.0.0:* users:((\"socat\",pid=33333,fd=5))\n",
+            "33333) printf 'socat TCP-LISTEN:12017,fork TCP:10.0.0.5:12017\\n' ;;",
+            "",
+            "",
+        );
+        assert!(!out.status.success(), "{out:?}");
+        assert!(actions.is_empty(), "{actions}");
+
+        // 8. Dual-stack sshd listening on both IPv4 and IPv6 with the same PID is signaled only once.
+        let (out, actions) = run_cleanup(
+            "public",
+            "0",
+            concat!(
+                "LISTEN 0 128 0.0.0.0:12017 0.0.0.0:* users:((\"sshd\",pid=44444,fd=5))\n",
+                "LISTEN 0 128 [::]:12017 [::]:* users:((\"sshd\",pid=44444,fd=6))\n",
+            ),
+            "44444) printf 'sshd: root@notty\\n' ;;",
+            "",
+            "",
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            actions.matches("signal:-TERM:44444").count(),
+            1,
+            "{actions}"
+        );
+
+        let _ = std::fs::remove_dir_all(&proc_dir);
     }
 
     #[cfg(unix)]
